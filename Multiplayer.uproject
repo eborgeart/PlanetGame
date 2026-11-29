@@ -136,6 +136,11 @@
 		{
 			"Name": "ShaderShift",
 			"Enabled": true
+		},
+		{
+			"Name": "IGToolsTCP",
+			"Enabled": true,
+			"MarketplaceURL": "com.epicgames.launcher://ue/marketplace/product/2620e5908c054480895560c229a5e4cc"
 		}
 	],
 	"TargetPlatforms": [
