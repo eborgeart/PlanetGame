@@ -1,0 +1,32 @@
+// Andriy Kalysh - 2026. All Rights Reserved.
+
+#pragma once
+
+#ifndef XFSDK_AA_COMMON_USH
+#define XFSDK_AA_COMMON_USH
+
+// XFSDK_AA plugin XFSDK_AA_Common.ush (x_aa_fp16), after TSR r.TSR.16BitVALU: the XFSDK_AA_FP16 permutation is compiled with
+// CFLAG_AllowRealTypes, so half is float16_t. Only values in a known small range use xaa_half (tonemapped edge colour).
+// Write literals without the f suffix, which would promote the expression back to float.
+#ifndef XFSDK_AA_FP16
+#define XFSDK_AA_FP16 0
+#endif
+
+#if XFSDK_AA_FP16
+	#define xaa_half half
+	#define xaa_half2 half2
+	#define xaa_half3 half3
+	#define xaa_half4 half4
+#else
+	#define xaa_half float
+	#define xaa_half2 float2
+	#define xaa_half3 float3
+	#define xaa_half4 float4
+#endif
+
+xaa_half XFSDK_AA_LumaH(const xaa_half3 Color)
+{
+	return dot(Color,xaa_half3(0.2126,0.7152,0.0722));
+}
+
+#endif

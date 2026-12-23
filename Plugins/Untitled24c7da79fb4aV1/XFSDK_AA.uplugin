@@ -1,0 +1,62 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0.2",
+	"FriendlyName": "XFSDK Enhanced SMAA",
+	"Description": "Enhanced spatial SMAA and optional two-frame temporal anti-aliasing with RCAS sharpening.",
+	"Category": "X Suite",
+	"CreatedBy": "Andriy Kalysh",
+	"CreatedByURL": "https://x.com/andkalysh",
+	"DocsURL": "",
+	"MarketplaceURL": "",
+	"SupportURL": "mailto:andriy.kalysh@gmail.com",
+	"EngineVersion": "5.8.0",
+	"CanContainContent": true,
+	"Installed": true,
+	"SupportedTargetPlatforms": [
+		"Win64",
+		"Linux",
+		"Mac"
+	],
+	"Modules": [
+		{
+			"Name": "XFSDK_AA_Core",
+			"Type": "Runtime",
+			"LoadingPhase": "Default",
+			"PlatformAllowList": [
+				"Win64",
+				"Linux",
+				"Mac"
+			],
+			"TargetDenyList": [
+				"Server"
+			]
+		},
+		{
+			"Name": "XFSDK_AA_Render",
+			"Type": "Runtime",
+			"LoadingPhase": "PostConfigInit",
+			"PlatformAllowList": [
+				"Win64",
+				"Linux",
+				"Mac"
+			],
+			"TargetDenyList": [
+				"Server"
+			]
+		},
+		{
+			"Name": "XFSDK_AA_Runtime",
+			"Type": "Runtime",
+			"LoadingPhase": "Default",
+			"PlatformAllowList": [
+				"Win64",
+				"Linux",
+				"Mac"
+			],
+			"TargetDenyList": [
+				"Server"
+			]
+		}
+	]
+}

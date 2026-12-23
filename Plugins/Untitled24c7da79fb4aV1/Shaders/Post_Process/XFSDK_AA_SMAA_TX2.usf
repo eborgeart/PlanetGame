@@ -1,0 +1,284 @@
+// Andriy Kalysh - 2026. All Rights Reserved.
+
+#include "/Engine/Private/Common.ush"
+
+Texture2D CurrentColor;
+Texture2D CurrentVelocity;
+Texture2D PreviousColor;
+Texture2D CurrentDepth;
+Texture2D<float2> PreviousObjectMotion;
+SamplerState BilinearClampSampler;
+RWTexture2D<float4> OutputColor;
+RWTexture2D<float2> OutputObjectMotion;
+
+float4 ScreenPosToHistoryUV;
+float4 HistoryUVMinMax;
+float2 CurrentJitterPixels;
+float2 PreviousJitterPixels;
+float2 CurrentTextureInvSize;
+float2 HistoryTextureInvSize;
+int2 ViewOffset;
+int2 ViewSize;
+float CurrentPreExposure;
+float PreviousPreExposure;
+uint ValidHistory;
+uint VelocityDilation;
+uint HistoryWeightMode; // 0 = CE3 motion falloff, 1 = object motion consistency (SMAA reprojection)
+float InvVelocityRejectionPixels;
+uint DebugMode;
+
+// The output grid is unjittered; both spatial frames still contain projection
+// jitter. Add each frame's own pixel jitter exactly once when reading its color.
+float4 SampleTX2Current(int2 Pixel)
+{
+    const float2 SamplePosition = clamp(float2(Pixel) + 0.5f + CurrentJitterPixels,float2(ViewOffset) + 0.5f,float2(ViewOffset + ViewSize) - 0.5f);
+    
+    return CurrentColor.SampleLevel(BilinearClampSampler,SamplePosition * CurrentTextureInvSize, 0.0f);
+}
+
+float4 SampleTX2Previous(float2 UV)
+{
+    float4 Previous = PreviousColor.SampleLevel(BilinearClampSampler, UV, 0.0f);
+    
+    Previous.rgb *= CurrentPreExposure / max(PreviousPreExposure, 1e-6f);
+    
+    return Previous;
+}
+
+int2 TX2NearestInputPixel(int2 Pixel)
+{
+    return clamp(int2(floor(float2(Pixel) + 0.5f + CurrentJitterPixels)),ViewOffset, ViewOffset + ViewSize - 1);
+}
+
+float4 LoadTX2Velocity(int2 Pixel)
+{
+    // UE may provide a velocity buffer with a different resolution from color.
+    uint Width, Height;
+    
+    CurrentVelocity.GetDimensions(Width, Height);
+    
+    const float2 UV = (float2(Pixel) + 0.5f) * CurrentTextureInvSize;
+    const int2 VelocityPixel = clamp(int2(UV * float2(Width, Height)),int2(0, 0), int2(Width, Height) - 1);
+    
+    return CurrentVelocity.Load(int3(VelocityPixel, 0));
+}
+
+int2 SelectTX2MotionPixel(int2 Pixel, out float DeviceDepth)
+{
+    const int2 Center = TX2NearestInputPixel(Pixel);
+    int2 MotionPixel = Center;
+    DeviceDepth = CurrentDepth.Load(int3(Center, 0)).r;
+
+    if (VelocityDilation != 0u)
+    {
+        [unroll]
+        for (int Y = -1; Y <= 1; ++Y)
+        {
+            [unroll]
+            for (int X = -1; X <= 1; ++X)
+            {
+                const int2 Tap = clamp(Center + int2(X, Y),ViewOffset, ViewOffset + ViewSize - 1);
+                const float Depth = CurrentDepth.Load(int3(Tap, 0)).r;
+                
+                [flatten]
+                if (Depth > DeviceDepth)
+                {
+                    DeviceDepth = Depth;
+                    MotionPixel = Tap;
+                }
+            }
+        }
+    }
+    return MotionPixel;
+}
+
+struct FTX2Reprojection
+{
+    float2 HistoryUV;
+    float2 BaseHistoryUV; // Unjittered; addresses the output-grid object motion history.
+    float2 ObjectMotionPixels; // Motion minus the camera motion of the same surface; zero on static geometry.
+    float MotionLengthUV; // Viewport UV, independent of backing texture padding.
+    uint Valid;
+    uint ObjectVelocity;
+    uint RejectReason; // 0 = valid, 1 = invalid reprojection, 2 = outside history.
+};
+
+// Pure reprojection: no DebugMode reads or UAV writes. The resolve and debug
+// entry points share this path.
+FTX2Reprojection ComputeTX2Reprojection(int2 Pixel)
+{
+    FTX2Reprojection Result = (FTX2Reprojection)0;
+    const float2 CurrentLocalUV = (float2(Pixel - ViewOffset) + 0.5f) / float2(ViewSize);
+    const float2 CurrentScreenPosition = ViewportUVToScreenPos(CurrentLocalUV);
+
+    float DeviceDepth;
+    const int2 MotionPixel = SelectTX2MotionPixel(Pixel, DeviceDepth);
+    const float4 EncodedVelocity = LoadTX2Velocity(MotionPixel);
+    const bool HasObjectVelocity = EncodedVelocity.x > 0.0f;
+    
+    Result.ObjectVelocity = HasObjectVelocity ? 1u : 0u;
+
+    // Camera motion of the selected surface. Depth belongs to the selected
+    // jittered input texel: reconstruct at that texel's unjittered position,
+    // then apply its motion to the output pixel, rather than moving the output
+    // pixel to the selected neighbor.
+    const float2 MotionLocalUV = (float2(MotionPixel - ViewOffset) + 0.5f - CurrentJitterPixels) / float2(ViewSize);
+    const float2 MotionScreenPosition = ViewportUVToScreenPos(MotionLocalUV);
+    const float4 PreviousClip = mul(float4(MotionScreenPosition, DeviceDepth, 1.0f), View.ClipToPrevClip);
+    const float2 CameraVelocity = MotionScreenPosition - PreviousClip.xy / PreviousClip.w;
+    const bool bCameraVelocityValid = all(isfinite(PreviousClip)) && PreviousClip.w > 1e-6f && all(isfinite(CameraVelocity));
+
+    float2 ScreenVelocity;
+    if (HasObjectVelocity)
+    {
+        // UE stores current-minus-previous NDC motion, including camera motion
+        // but excluding jitter. Do not add camera motion or a jitter delta here.
+        ScreenVelocity = DecodeVelocityFromTexture(EncodedVelocity).xy;
+    }
+    else
+    {
+        if (!bCameraVelocityValid)
+        {
+            Result.RejectReason = 1u;
+            return Result;
+        }
+
+        ScreenVelocity = CameraVelocity;
+    }
+
+    if (!all(isfinite(ScreenVelocity)))
+    {
+        Result.RejectReason = 1u;
+        return Result;
+    }
+
+    // Static geometry reprojects exactly from depth, so only motion of its own
+    // marks a different surface; camera acceleration must not reject history.
+    if (HasObjectVelocity && bCameraVelocityValid)
+        Result.ObjectMotionPixels = (ScreenVelocity - CameraVelocity) * float2(0.5f, -0.5f) * float2(ViewSize);
+
+    const float2 PreviousScreenPosition = CurrentScreenPosition - ScreenVelocity;
+    const float2 ReprojectionOffsetUV = -ScreenVelocity * float2(0.5f, -0.5f);
+    Result.MotionLengthUV = length(ReprojectionOffsetUV);
+
+    // CE3 clamps the displacement to 0.02 UV. Its motion falloff has already
+    // dropped the history at 0.01, so the clamp only applies to that mode.
+    const float MaxOffsetUV = HistoryWeightMode == 0u ? 0.02f : 1e6f;
+    const float2 ClampedOffsetUV = ReprojectionOffsetUV * (min(MaxOffsetUV, Result.MotionLengthUV) / max(Result.MotionLengthUV, 1e-6f));
+    const float2 ClampedPreviousScreen = CurrentScreenPosition + ClampedOffsetUV * float2(2.0f, -2.0f);
+    const float2 BaseHistoryUV = ClampedPreviousScreen * ScreenPosToHistoryUV.xy + ScreenPosToHistoryUV.zw;
+
+    Result.BaseHistoryUV = BaseHistoryUV;
+    Result.HistoryUV = BaseHistoryUV + PreviousJitterPixels * HistoryTextureInvSize;
+
+    // Test the true reprojected position as well as the clamped sample.
+    if (any(abs(PreviousScreenPosition) >= 1.0f) || any(Result.HistoryUV < HistoryUVMinMax.xy) || any(Result.HistoryUV > HistoryUVMinMax.zw))
+    {
+        Result.RejectReason = 2u;
+        return Result;
+    }
+
+    Result.Valid = 1u;
+    return Result;
+}
+
+float2 LoadTX2PreviousObjectMotion(float2 BaseHistoryUV)
+{
+    const float2 UV = clamp(BaseHistoryUV, HistoryUVMinMax.xy, HistoryUVMinMax.zw);
+    return PreviousObjectMotion.Load(int3(int2(UV / HistoryTextureInvSize), 0));
+}
+
+// Object motion difference against the reprojected history, in units of the rejection distance.
+float TX2ObjectMotionMismatch(FTX2Reprojection Reprojection)
+{
+    return length(Reprojection.ObjectMotionPixels - LoadTX2PreviousObjectMotion(Reprojection.BaseHistoryUV)) * InvVelocityRejectionPixels;
+}
+
+// The two jitter phases only cancel with an exact 50/50 blend; anything less
+// flickers at half the frame rate wherever the phases differ (thin foliage).
+float TX2HistoryWeight(FTX2Reprojection Reprojection)
+{
+    if (Reprojection.Valid == 0u)
+        return 0.0f;
+
+    // CE3: fade history out with absolute motion.
+    if (HistoryWeightMode == 0u)
+        return 0.5f * (1.0f - saturate(Reprojection.MotionLengthUV / 0.01f));
+
+    // SMAA TX2 reprojection: keep 50/50 unless the history belongs to a
+    // surface that moved differently. Quadratic, so small velocity noise
+    // (wind, animation) leaves the blend at 0.5.
+    const float Mismatch = TX2ObjectMotionMismatch(Reprojection);
+    return 0.5f * saturate(1.0f - Mismatch * Mismatch);
+}
+
+[numthreads(8, 8, 1)]
+void SMAATX2ResolveCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+    if (any(DispatchThreadId.xy >= uint2(ViewSize)))
+        return;
+
+    const int2 Pixel = ViewOffset + int2(DispatchThreadId.xy);
+    const float4 Current = SampleTX2Current(Pixel);
+
+    // Written every frame, including first frames and rejected pixels, so the next frame can compare against it.
+    const FTX2Reprojection Reprojection = ComputeTX2Reprojection(Pixel);
+    OutputObjectMotion[Pixel] = Reprojection.ObjectMotionPixels;
+
+    if (ValidHistory == 0u)
+    {
+        OutputColor[Pixel] = Current;
+        return;
+    }
+
+    if (Reprojection.Valid == 0u)
+    {
+        OutputColor[Pixel] = Current;
+        return;
+    }
+
+    const float4 Previous = SampleTX2Previous(Reprojection.HistoryUV);
+    OutputColor[Pixel] = float4(
+        lerp(Current.rgb, Previous.rgb, TX2HistoryWeight(Reprojection)), Current.a);
+}
+
+// Editor diagnostics (x_smaa_tx2_debug):
+//  1 history weight, 2 reprojection classification, 3 current/previous difference x8.
+// Mode 2: yellow = no history, magenta = invalid reprojection, red = outside history,
+// blue = UE object/WPO velocity buffer, white = camera reprojection.
+[numthreads(8, 8, 1)]
+void SMAATX2DebugCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+    if (any(DispatchThreadId.xy >= uint2(ViewSize)))
+        return;
+
+    const int2 Pixel = ViewOffset + int2(DispatchThreadId.xy);
+    const float4 Current = SampleTX2Current(Pixel);
+
+    if (ValidHistory == 0u)
+    {
+        OutputColor[Pixel] = DebugMode == 2u
+            ? float4(1.0f, 1.0f, 0.0f, 1.0f) : float4(0.0f, 0.0f, 0.0f, 1.0f);
+        return;
+    }
+
+    const FTX2Reprojection Reprojection = ComputeTX2Reprojection(Pixel);
+    if (Reprojection.Valid == 0u)
+    {
+        float3 Color = float3(0.0f, 0.0f, 0.0f);
+        if (DebugMode == 2u)
+            Color = Reprojection.RejectReason == 1u
+                ? float3(1.0f, 0.0f, 1.0f) : float3(1.0f, 0.0f, 0.0f);
+        OutputColor[Pixel] = float4(Color, 1.0f);
+        return;
+    }
+
+    const float4 Previous = SampleTX2Previous(Reprojection.HistoryUV);
+    if (DebugMode == 1u)
+        OutputColor[Pixel] = float4(TX2HistoryWeight(Reprojection).xxx, 1.0f);
+    else if (DebugMode == 2u)
+        OutputColor[Pixel] = float4(Reprojection.ObjectVelocity != 0u
+            ? float3(0.0f, 0.0f, 1.0f) : float3(1.0f, 1.0f, 1.0f), 1.0f);
+    else
+        OutputColor[Pixel] = float4(abs(Current.rgb - Previous.rgb) * 8.0f, 1.0f);
+}

@@ -1,0 +1,60 @@
+// Andriy Kalysh - 2026. All Rights Reserved.
+//
+// AMD FidelityFX RCAS, run in a reversible tonemapped space: RCAS assumes [0,1] input,
+// and on raw pre-exposed HDR its clipping limit disables sharpening on anything above 1.
+
+#include "/Engine/Private/Common.ush"
+
+Texture2D<float4> InputSceneColor;
+RWTexture2D<float4> OutputTexture;
+
+int2 ViewOffset;
+int2 ViewSize;
+float Sharpness;
+
+static const float RCAS_EPSILON = 1.0e-5f;
+
+// Keeps 1 + 4 * Lobe >= 0.25, so the normalisation never approaches zero.
+static const float RCAS_LIMIT = 0.25f - 1.0f / 16.0f;
+
+float RCASMax3(float3 Value)
+{
+	return max(Value.x, max(Value.y, Value.z));
+}
+
+float3 RCASLoad(int2 Pixel)
+{
+	const float3 Color = max(InputSceneColor.Load(int3(Pixel, 0)).rgb, 0.0f);
+	return Color * rcp(1.0f + RCASMax3(Color));
+}
+
+[numthreads(8, 8, 1)]
+void RCASCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (any(DispatchThreadId.xy >= uint2(ViewSize)))
+		return;
+
+	const int2 Pixel = ViewOffset + int2(DispatchThreadId.xy);
+	const int2 ViewMin = ViewOffset;
+	const int2 ViewMax = ViewOffset + ViewSize - int2(1, 1);
+
+	const float3 North = RCASLoad(clamp(Pixel + int2(0, -1), ViewMin, ViewMax));
+	const float3 West = RCASLoad(clamp(Pixel + int2(-1, 0), ViewMin, ViewMax));
+	const float3 Center = RCASLoad(Pixel);
+	const float3 East = RCASLoad(clamp(Pixel + int2(1, 0), ViewMin, ViewMax));
+	const float3 South = RCASLoad(clamp(Pixel + int2(0, 1), ViewMin, ViewMax));
+
+	const float3 Minimum4 = min(min(North, West), min(East, South));
+	const float3 Maximum4 = max(max(North, West), max(East, South));
+	const float3 HitMinimum = Minimum4 / max(4.0f * Maximum4, RCAS_EPSILON);
+	const float3 HitMaximum = (1.0f - Maximum4) / min(4.0f * Minimum4 - 4.0f, -RCAS_EPSILON);
+
+	// The per-channel lobe is the strongest one that does not clip against the cross neighbourhood.
+	// Sharpness above 1 deliberately overshoots that bound; RCAS_LIMIT still caps the absolute lobe.
+	const float NoClipLobe = min(RCASMax3(max(-HitMinimum, HitMaximum)), 0.0f);
+	const float Lobe = max(-RCAS_LIMIT, NoClipLobe * Sharpness);
+
+	const float3 Sharpened = saturate((Lobe * (North + West + East + South) + Center) * rcp(1.0f + 4.0f * Lobe));
+
+	OutputTexture[Pixel] = float4(Sharpened * rcp(max(1.0f - RCASMax3(Sharpened), 1.0f / 256.0f)), InputSceneColor.Load(int3(Pixel, 0)).a);
+}
